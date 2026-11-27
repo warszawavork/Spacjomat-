@@ -1817,7 +1817,6 @@ public class SpacjomatContext : ApplicationContext
                     if (!isSessionLocked && !isSuspended)
                     {
                         if (hookId == IntPtr.Zero) ReinstallHookSafe("brak haka");
-                        else if (watchdogTicks % 3 == 0) ReinstallHookSafe("watchdog");
                         EnsureHotkeysRegistered(false);
                         EnsurePillAlwaysOnDesktop();
                     }
@@ -3573,7 +3572,7 @@ public class SpacjomatContext : ApplicationContext
         }
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        int maxBudgetMs = isLiveTyping ? 6 : 60;
+        int maxBudgetMs = isLiveTyping ? 4 : 60;
 
         Action<string, int> evalCandidate = (dictWord, freq) =>
         {
@@ -4385,6 +4384,7 @@ public class SpacjomatContext : ApplicationContext
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.AboveNormal; } catch { }
             Application.Run(new SpacjomatContext());
             return IntentionalExit ? 99 : 1;
         }
