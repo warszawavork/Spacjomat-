@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -16,7 +17,7 @@ public class AiConfig
     public bool EnableAi = true;
     public string Provider = "gemini"; // "gemini" or "openai"
     public string ApiKey = "";
-    public string Model = "gemini-3.1-flash-lite";
+    public string Model = "gemini-3.5-flash-lite";
     public string CustomEndpoint = "";
     public string Style = "natural"; // "natural", "business", "strict"
     public string CorrectionMode = "suggest"; // "suggest" or "auto"
@@ -39,7 +40,7 @@ public class AiConfig
     public void Clamp()
     {
         if (string.IsNullOrEmpty(Provider)) Provider = "gemini";
-        if (string.IsNullOrEmpty(Model)) Model = "gemini-3.1-flash-lite";
+        if (string.IsNullOrEmpty(Model)) Model = "gemini-3.5-flash-lite";
         if (string.IsNullOrEmpty(Style)) Style = "natural";
         if (CorrectionMode != "auto") CorrectionMode = "suggest";
         if (DailyLimitEstimate < 20) DailyLimitEstimate = 20;
@@ -391,11 +392,23 @@ public static class AiCorrectionEngine
     private static DateTime cachedGeminiModelsExpiry = DateTime.MinValue;
     private static int lastWarmUpTick = 0;
 
+    private static void EnsureFastTls()
+    {
+        try
+        {
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288; // TLS 1.2 + TLS 1.3
+        }
+        catch
+        {
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+        }
+    }
+
     static AiCorrectionEngine()
     {
         try
         {
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            EnsureFastTls();
             ServicePointManager.Expect100Continue = false;
             ServicePointManager.UseNagleAlgorithm = false;
             ServicePointManager.DefaultConnectionLimit = 24;
@@ -469,8 +482,8 @@ public static class AiCorrectionEngine
 
         if (!jsonSuggestMode)
         {
-            return "Szybki korektor PL/EN. Wykryj język tekstu (polski lub angielski) i popraw w tym samym języku (nie tłumacz). " + styleNote +
-                   " Popraw literówki, znaki diakrytyczne, błędne słowa, gramatykę i interpunkcję w CAŁYM tekście bez skracania. Zachowaj URL i liczby. Zwróć WYŁĄCZNIE poprawiony tekst.";
+            return "Korektor PL/EN. Wykryj język i popraw w tym samym języku (nie tłumacz). " + styleNote +
+                   " Popraw literówki, znaki diakrytyczne, gramatykę i interpunkcję bez skracania; zachowaj URL i liczby. Zwróć TYLKO poprawiony tekst.";
         }
 
         if (style == "strict" || inputLen > 350)
@@ -511,7 +524,7 @@ public static class AiCorrectionEngine
         var found = new List<string>();
         try
         {
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            EnsureFastTls();
             var headers = new Dictionary<string, string>();
             headers["x-goog-api-key"] = cleanKey;
 
@@ -637,9 +650,9 @@ public static class AiCorrectionEngine
         int score = 0;
         if (l.Contains("flash")) score += 500;
         if (l.Contains("lite")) score += 320;
-        if (l.Contains("3.1-flash-lite") && !l.Contains("preview")) score += 175;
-        if (l.Contains("flash-lite-latest")) score += 155;
-        if (l.Contains("3.5-flash-lite")) score += 135;
+        if (l.Contains("3.5-flash-lite") && !l.Contains("preview")) score += 185;
+        if (l.Contains("3.1-flash-lite") && !l.Contains("preview")) score += 165;
+        if (l.Contains("flash-lite-latest")) score += 140;
         if (l.Contains("3.5")) score += 95;
         if (l.Contains("3.1")) score += 85;
         if (l.Contains("3.")) score += 70;
@@ -660,11 +673,13 @@ public static class AiCorrectionEngine
             if (thinkingModeCache.TryGetValue(m, out cached)) return cached;
         }
         if (m.Contains("2.0") || m.Contains("image") || m.Contains("tts")) return "none";
-        if (m.Contains("3.5") || m.Contains("3.6") || m.Contains("3.7") || m.Contains("3.8") || m.Contains("omni") || m.Contains("flash-lite-latest") || m.Contains("flash-latest"))
+        // Wszystkie modele serii Gemini 3.x (3.1, 3.5, 3.6, 3.7, 3.8, flash-lite-latest) uzywaja thinkingLevel:"minimal" (~400-600ms, 0 thinking tokens).
+        // Uwaga: thinkingBudget:0 na gemini-3.1-flash-lite powodowal 6-sekundowy timeout!
+        if (m.Contains("3.") || m.Contains("3-flash") || m.Contains("omni") || m.Contains("flash-lite-latest") || m.Contains("flash-latest"))
         {
             return "minimal";
         }
-        if (m.Contains("3.1") || m.Contains("2.5") || m.Contains("3-flash"))
+        if (m.Contains("2.5"))
         {
             return "budget0";
         }
@@ -893,7 +908,7 @@ public static class AiCorrectionEngine
 
         try
         {
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            EnsureFastTls();
             string cleanKey = AiConfig.SanitizeKey(cfg.ApiKey);
             string cacheKey = string.Format("{0}|{1}|{2}|{3}|{4}", cfg.Provider, usedModel, cfg.Style, jsonMode ? "1" : "0", inputText);
             string cached = GetCachedAi(cacheKey);
@@ -912,7 +927,7 @@ public static class AiCorrectionEngine
 
             if (cfg.Provider == "gemini")
             {
-                string primaryModel = string.IsNullOrEmpty(cfg.Model) ? "gemini-3.1-flash-lite" : cfg.Model.Trim();
+                string primaryModel = string.IsNullOrEmpty(cfg.Model) ? "gemini-3.5-flash-lite" : cfg.Model.Trim();
                 // Jesli glowny model mial niedawno 503/429 lub jest wyraźnie wolniejszy niz zapas, od razu uzyj zdrowego zapasu
                 string hedgeBackup = PickFastHedgeModel(primaryModel);
                 if (IsModelOnCooldown(primaryModel) && !string.IsNullOrEmpty(hedgeBackup))
@@ -927,7 +942,7 @@ public static class AiCorrectionEngine
                 if (cfg.FastHedgeMode && !string.IsNullOrEmpty(hedgeBackup) && !IsModelOnCooldown(hedgeBackup))
                 {
                     double avg = GetModelAvgMs(primaryModel);
-                    int hedgeDelayMs = (inputText != null && inputText.Length > 350) ? 1700 : ((avg > 1800) ? 800 : 1100);
+                    int hedgeDelayMs = (inputText != null && inputText.Length > 350) ? 1350 : ((avg > 1500) ? 600 : 750);
                     resultText = ExecuteGeminiHedged(primaryModel, hedgeBackup, cleanKey, sysPrompt, inputText, jsonMode, timeoutMs, hedgeDelayMs, out usedModel, out errorMsg, out errCode);
                 }
                 else
@@ -1061,7 +1076,7 @@ public static class AiCorrectionEngine
     private static string PickFastHedgeModel(string primaryModel)
     {
         string p = (primaryModel ?? "").ToLowerInvariant();
-        string[] pool = new string[] { "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash-lite" };
+        string[] pool = new string[] { "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest" };
         foreach (string cand in pool)
         {
             if (!cand.Equals(p, StringComparison.OrdinalIgnoreCase) && !IsModelOnCooldown(cand)) return cand;
@@ -1073,6 +1088,7 @@ public static class AiCorrectionEngine
         return null;
     }
 
+    // Bezpieczna asekuracja rownolegla oparta wylacznie na Monitor.Wait/PulseAll (zero ManualResetEvent -> brak ObjectDisposedException!).
     private static string ExecuteGeminiHedged(
         string primaryModel, string backupModel, string cleanKey, string sysPrompt, string inputText,
         bool jsonMode, int timeoutMs, int hedgeDelayMs, out string usedModel, out string errorMsg, out int errCode)
@@ -1082,90 +1098,156 @@ public static class AiCorrectionEngine
         errCode = 0;
 
         object winLock = new object();
-        int winnerState = 0; // 0=pending, 1=done success, 2=both done failed
-        int finishedCount = 0;
-        bool needBoth = false;
+        int winnerState = 0; // 0=pending, 1=done success, 2=done failed
+        bool primaryDone = false;
+        bool backupStarted = false;
+        bool backupDone = false;
         string winText = null, winModel = primaryModel, lastErr = null;
         int lastCode = 0;
         HttpWebRequest reqPrimary = null;
         HttpWebRequest reqBackup = null;
-        var doneEvent = new ManualResetEvent(false);
+
+        Action launchBackupWorker = () =>
+        {
+            lock (winLock)
+            {
+                if (winnerState != 0 || backupStarted) return;
+                backupStarted = true;
+            }
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string e = null; int c = 0; string r = null;
+                try
+                {
+                    lock (winLock) { if (winnerState != 0) return; }
+                    r = CallGeminiSmart(backupModel, cleanKey, sysPrompt, inputText, jsonMode, timeoutMs, req =>
+                    {
+                        bool abortNow = false;
+                        lock (winLock)
+                        {
+                            reqBackup = req;
+                            if (winnerState != 0) abortNow = true;
+                        }
+                        if (abortNow) { try { req.Abort(); } catch { } }
+                    }, out e, out c);
+                }
+                catch (Exception ex)
+                {
+                    e = ex.Message;
+                }
+                HttpWebRequest toAbort = null;
+                lock (winLock)
+                {
+                    backupDone = true;
+                    if (winnerState == 0 && !string.IsNullOrEmpty(r))
+                    {
+                        winnerState = 1;
+                        winText = r;
+                        winModel = backupModel;
+                        toAbort = reqPrimary;
+                    }
+                    else
+                    {
+                        if (!string.IsNullOrEmpty(e) && string.IsNullOrEmpty(lastErr)) { lastErr = e; lastCode = c; }
+                        if (primaryDone && winnerState == 0) winnerState = 2;
+                    }
+                    Monitor.PulseAll(winLock);
+                }
+                if (toAbort != null) { try { toAbort.Abort(); } catch { } }
+            });
+        };
 
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            string e; int c;
-            string r = CallGeminiSmart(primaryModel, cleanKey, sysPrompt, inputText, jsonMode, timeoutMs, req => { lock (winLock) reqPrimary = req; }, out e, out c);
+            string e = null; int c = 0; string r = null;
+            try
+            {
+                r = CallGeminiSmart(primaryModel, cleanKey, sysPrompt, inputText, jsonMode, timeoutMs, req =>
+                {
+                    bool abortNow = false;
+                    lock (winLock)
+                    {
+                        reqPrimary = req;
+                        if (winnerState != 0) abortNow = true;
+                    }
+                    if (abortNow) { try { req.Abort(); } catch { } }
+                }, out e, out c);
+            }
+            catch (Exception ex)
+            {
+                e = ex.Message;
+            }
+            HttpWebRequest toAbort = null;
             lock (winLock)
             {
-                finishedCount++;
+                primaryDone = true;
                 if (winnerState == 0 && !string.IsNullOrEmpty(r))
                 {
                     winnerState = 1;
                     winText = r;
                     winModel = primaryModel;
-                    try { if (reqBackup != null) reqBackup.Abort(); } catch { }
-                    doneEvent.Set();
+                    toAbort = reqBackup;
                 }
                 else
                 {
                     if (!string.IsNullOrEmpty(e)) { lastErr = e; lastCode = c; }
-                    if (!needBoth || finishedCount >= 2)
-                    {
-                        if (winnerState == 0) winnerState = 2;
-                        doneEvent.Set();
-                    }
+                    if (backupStarted && backupDone && winnerState == 0) winnerState = 2;
                 }
+                Monitor.PulseAll(winLock);
             }
+            if (toAbort != null) { try { toAbort.Abort(); } catch { } }
         });
 
-        if (!doneEvent.WaitOne(hedgeDelayMs))
+        var swWait = System.Diagnostics.Stopwatch.StartNew();
+        bool needBackupNow = false;
+        lock (winLock)
         {
-            bool launchBackup = false;
-            lock (winLock)
+            while (winnerState == 0 && !primaryDone)
             {
-                if (winnerState == 0)
-                {
-                    needBoth = true;
-                    launchBackup = true;
-                }
+                int rem = hedgeDelayMs - (int)swWait.ElapsedMilliseconds;
+                if (rem <= 0) break;
+                Monitor.Wait(winLock, rem);
             }
-
-            if (launchBackup)
+            if (winnerState == 0)
             {
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    string e; int c;
-                    string r = CallGeminiSmart(backupModel, cleanKey, sysPrompt, inputText, jsonMode, timeoutMs, req => { lock (winLock) reqBackup = req; }, out e, out c);
-                    lock (winLock)
-                    {
-                        finishedCount++;
-                        if (winnerState == 0 && !string.IsNullOrEmpty(r))
-                        {
-                            winnerState = 1;
-                            winText = r;
-                            winModel = backupModel;
-                            try { if (reqPrimary != null) reqPrimary.Abort(); } catch { }
-                            doneEvent.Set();
-                        }
-                        else
-                        {
-                            if (!string.IsNullOrEmpty(e) && string.IsNullOrEmpty(lastErr)) { lastErr = e; lastCode = c; }
-                            if (finishedCount >= 2)
-                            {
-                                if (winnerState == 0) winnerState = 2;
-                                doneEvent.Set();
-                            }
-                        }
-                    }
-                });
+                needBackupNow = true;
             }
-            doneEvent.WaitOne(timeoutMs + 800);
         }
 
-        doneEvent.Close();
-        usedModel = winModel;
-        errorMsg = lastErr;
-        errCode = lastCode;
+        if (needBackupNow)
+        {
+            // Jesli primary zwrocil blad (np. 503/429) albo nie odpowiedzial w hedgeDelayMs, natychmiast startujemy backup!
+            bool isBadKey = (lastErr != null && (lastErr.IndexOf("API key", StringComparison.OrdinalIgnoreCase) >= 0 || lastErr.IndexOf("API_KEY", StringComparison.OrdinalIgnoreCase) >= 0));
+            if (!isBadKey)
+            {
+                launchBackupWorker();
+                int totalLimit = timeoutMs + 900;
+                lock (winLock)
+                {
+                    while (winnerState == 0 && !(primaryDone && backupDone))
+                    {
+                        int rem = totalLimit - (int)swWait.ElapsedMilliseconds;
+                        if (rem <= 0) break;
+                        Monitor.Wait(winLock, rem);
+                    }
+                    if (winnerState == 0) winnerState = 2;
+                }
+            }
+        }
+
+        // Posprzataj ewentualne wiszace zapytanie po wyjsciu z petli
+        HttpWebRequest strayP = null, strayB = null;
+        lock (winLock)
+        {
+            if (winnerState == 0) winnerState = 2;
+            if (!primaryDone) strayP = reqPrimary;
+            if (backupStarted && !backupDone) strayB = reqBackup;
+            usedModel = winModel;
+            errorMsg = lastErr;
+            errCode = lastCode;
+        }
+        if (strayP != null) { try { strayP.Abort(); } catch { } }
+        if (strayB != null) { try { strayB.Abort(); } catch { } }
         return winText;
     }
 
@@ -1528,7 +1610,7 @@ public class SpacjomatContext : ApplicationContext
     }
 
     // Knowledge Base & State
-    public static Dictionary<string, string> directRules = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public static ConcurrentDictionary<string, string> directRules = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     public static Dictionary<string, string> bigramRules = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     public static HashSet<string> whitelist = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public static Dictionary<string, int> dictionary = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -2493,7 +2575,7 @@ public class SpacjomatContext : ApplicationContext
         SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
     }
 
-    private static void ReleaseAllModifiers()
+    private static bool ReleaseAllModifiers()
     {
         ushort[] vks   = { 0xA0, 0xA1, 0x10, 0xA4, 0xA5, 0x12, 0xA2, 0xA3, 0x11 };
         ushort[] scans = { 0x2A, 0x36, 0x2A, 0x38, 0x38, 0x38, 0x1D, 0x1D, 0x1D };
@@ -2515,7 +2597,9 @@ public class SpacjomatContext : ApplicationContext
         if (batch.Count > 0)
         {
             SendInput((uint)batch.Count, batch.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+            return true;
         }
+        return false;
     }
 
     private static void WaitForModifiersReleased(int maxWaitMs)
@@ -2534,8 +2618,8 @@ public class SpacjomatContext : ApplicationContext
                 }
             }
             if (!anyDown) break;
-            Thread.Sleep(8);
-            elapsed += 8;
+            Thread.Sleep(6);
+            elapsed += 6;
         }
     }
 
@@ -2544,17 +2628,16 @@ public class SpacjomatContext : ApplicationContext
         isSimulatingInput = true;
         try
         {
-            ReleaseAllModifiers();
-            Thread.Sleep(6);
+            if (ReleaseAllModifiers()) Thread.Sleep(5);
 
             SendKeyInput(0xA2, 0x1D, false, false); // LCtrl DOWN
-            Thread.Sleep(10);
-
-            SendKeyInput(vkKey, scanKey, false, false); // Key DOWN
             Thread.Sleep(8);
 
-            SendKeyInput(vkKey, scanKey, true, false);  // Key UP
+            SendKeyInput(vkKey, scanKey, false, false); // Key DOWN
             Thread.Sleep(6);
+
+            SendKeyInput(vkKey, scanKey, true, false);  // Key UP
+            Thread.Sleep(5);
 
             SendKeyInput(0xA2, 0x1D, true, false);  // LCtrl UP
         }
@@ -4015,7 +4098,7 @@ public class SpacjomatContext : ApplicationContext
                     if (vk == VK_F9)
                     {
                         suppressNextF9Up = true;
-                        ThreadPool.QueueUserWorkItem(_ => RunOnUi(() => { if (Instance != null) Instance.ToggleState(); }));
+                        ThreadPool.QueueUserWorkItem(_ => { try { RunOnUi(() => { if (Instance != null) Instance.ToggleState(); }); } catch (Exception ex) { Log("F9 err: " + ex.Message); } });
                         return (IntPtr)1;
                     }
 
@@ -4024,8 +4107,12 @@ public class SpacjomatContext : ApplicationContext
                         suppressNextF7Up = true;
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            Log("Hook caught F7 -> AI (whole field)");
-                            TriggerInPlaceCorrection(true, true, false);
+                            try
+                            {
+                                Log("Hook caught F7 -> AI (whole field)");
+                                TriggerInPlaceCorrection(true, true, false);
+                            }
+                            catch (Exception ex) { Log("F7 err: " + ex.Message); }
                         });
                         return (IntPtr)1;
                     }
@@ -4035,8 +4122,12 @@ public class SpacjomatContext : ApplicationContext
                         suppressNextF8Up = true;
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            Log("Hook caught F8 -> Fast Offline Database");
-                            TriggerInPlaceCorrection(false, false, true);
+                            try
+                            {
+                                Log("Hook caught F8 -> Fast Offline Database");
+                                TriggerInPlaceCorrection(false, false, true);
+                            }
+                            catch (Exception ex) { Log("F8 err: " + ex.Message); }
                         });
                         return (IntPtr)1;
                     }
@@ -4052,8 +4143,12 @@ public class SpacjomatContext : ApplicationContext
                         suppressNextKUp = true;
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            Log("Hook caught Ctrl+Shift/Alt+K -> Fast Offline Database");
-                            TriggerInPlaceCorrection(false, false, true);
+                            try
+                            {
+                                Log("Hook caught Ctrl+Shift/Alt+K -> Fast Offline Database");
+                                TriggerInPlaceCorrection(false, false, true);
+                            }
+                            catch (Exception ex) { Log("Ctrl+Shift+K err: " + ex.Message); }
                         });
                         return (IntPtr)1;
                     }
@@ -4063,8 +4158,12 @@ public class SpacjomatContext : ApplicationContext
                         suppressNextLUp = true;
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            Log("Hook caught Ctrl+Shift+L -> AI (whole field)");
-                            TriggerInPlaceCorrection(true, true, false);
+                            try
+                            {
+                                Log("Hook caught Ctrl+Shift+L -> AI (whole field)");
+                                TriggerInPlaceCorrection(true, true, false);
+                            }
+                            catch (Exception ex) { Log("Ctrl+Shift+L err: " + ex.Message); }
                         });
                         return (IntPtr)1;
                     }
@@ -4237,7 +4336,7 @@ public class SpacjomatContext : ApplicationContext
     {
         try
         {
-            string line = string.Format("[{0:HH:mm:ss}] {1}\r\n", DateTime.Now, msg);
+            string line = string.Format("[{0:HH:mm:ss.fff}] {1}\r\n", DateTime.Now, msg);
             lock (logLock)
             {
                 if (logQueue.Count < 1000) logQueue.Enqueue(line);
@@ -4381,6 +4480,21 @@ public class SpacjomatContext : ApplicationContext
                 }
                 return 99;
             }
+
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (s, e) =>
+            {
+                try { Log("UI ThreadException (recovered): " + (e.Exception != null ? e.Exception.ToString() : "unknown")); } catch { }
+            };
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            {
+                try
+                {
+                    Log("AppDomain UnhandledException: " + (e.ExceptionObject != null ? e.ExceptionObject.ToString() : "unknown"));
+                    FlushLogQueue();
+                }
+                catch { }
+            };
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -6409,20 +6523,28 @@ public class SpacjomatStudioForm : Form
         {
             lblStats.Text = "🧠 AI analizuje sens i logikę tekstu...";
             ThreadPool.QueueUserWorkItem(s => {
-                string err;
-                long ms;
-                string aiRes = AiCorrectionEngine.CorrectWithAi(raw, SpacjomatContext.aiConfig, out err, out ms);
-                this.BeginInvoke(new Action(() => {
-                    if (!string.IsNullOrEmpty(aiRes))
+                try
+                {
+                    string err;
+                    long ms;
+                    string aiRes = AiCorrectionEngine.CorrectWithAi(raw, SpacjomatContext.aiConfig, out err, out ms);
+                    if (!this.IsDisposed && this.IsHandleCreated)
                     {
-                        txtOutput.Text = aiRes;
-                        lblStats.Text = string.Format("🧠 AI Poprawiono logicznie cały tekst ({0} ms)", ms);
+                        this.BeginInvoke(new Action(() => {
+                            if (this.IsDisposed) return;
+                            if (!string.IsNullOrEmpty(aiRes))
+                            {
+                                txtOutput.Text = aiRes;
+                                lblStats.Text = string.Format("🧠 AI Poprawiono logicznie cały tekst ({0} ms)", ms);
+                            }
+                            else
+                            {
+                                RunOfflineInternal(raw, " (AI niedostępne: " + err + " -> użyto bazy Offline)");
+                            }
+                        }));
                     }
-                    else
-                    {
-                        RunOfflineInternal(raw, " (AI niedostępne: " + err + " -> użyto bazy Offline)");
-                    }
-                }));
+                }
+                catch (Exception ex) { SpacjomatContext.Log("Studio AI error: " + ex.Message); }
             });
             return;
         }
@@ -6445,21 +6567,27 @@ public class SpacjomatStudioForm : Form
     private void PasteAndCorrect()
     {
         ThreadPool.QueueUserWorkItem(s => {
-            string t = null;
-            Thread sta = new Thread(() => {
-                try { if (Clipboard.ContainsText()) t = Clipboard.GetText(); } catch { }
-            });
-            sta.SetApartmentState(ApartmentState.STA);
-            sta.Start();
-            sta.Join(300);
-
-            if (!string.IsNullOrEmpty(t))
+            try
             {
-                this.BeginInvoke(new Action(() => {
-                    txtInput.Text = t;
-                    RunCorrection(true);
-                }));
+                string t = null;
+                Thread sta = new Thread(() => {
+                    try { if (Clipboard.ContainsText()) t = Clipboard.GetText(); } catch { }
+                });
+                sta.IsBackground = true;
+                sta.SetApartmentState(ApartmentState.STA);
+                sta.Start();
+                sta.Join(300);
+
+                if (!string.IsNullOrEmpty(t) && !this.IsDisposed && this.IsHandleCreated)
+                {
+                    this.BeginInvoke(new Action(() => {
+                        if (this.IsDisposed) return;
+                        txtInput.Text = t;
+                        RunCorrection(true);
+                    }));
+                }
             }
+            catch (Exception ex) { SpacjomatContext.Log("Studio PasteAndCorrect error: " + ex.Message); }
         });
     }
 
